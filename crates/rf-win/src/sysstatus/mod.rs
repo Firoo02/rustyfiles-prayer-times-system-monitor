@@ -43,6 +43,7 @@ pub mod network;
 pub mod inuse;
 pub mod power;
 pub mod radio;
+pub mod sysmon;
 pub mod toggles;
 pub mod wifi;
 

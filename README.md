@@ -1,3 +1,103 @@
+# RustyFiles — Prayer Times & System Performance Monitor (Custom Fork)
+
+> [!NOTE]
+> **Original Project & Full Credits**
+> This repository is an unofficial custom fork based on **[RustyFiles v1.3.5](https://github.com/gelenmedya/rustyfiles)**, originally created and maintained by **Özer Güzel ([@gelenmedya](https://github.com/gelenmedya))**.
+> All original architecture, GPUI/HyperGlass engine, file manager, Dock, and core code belong to **Özer Güzel (gelenmedya)** under the original **[MIT License](LICENSE)**.
+> Please support the original author at [rustyfiles.com](https://rustyfiles.com), [GitHub Sponsors](https://github.com/sponsors/gelenmedya), or [Buy Me a Coffee](https://www.buymeacoffee.com/ozerguzel).
+
+<p align="center">
+  <img alt="Custom RustyFiles Dock showing Prayer Times on the left island and CPU/GPU/RAM monitor on the right island" src="docs/readme/custom-dock-preview.png" width="100%">
+</p>
+
+---
+
+## English — What Was Added & Modified
+
+This fork extends the native RustyFiles Windows Dock (`crates/rf-app/src/dock/` and `crates/rf-win/src/sysstatus/`) with two built-in, zero-dependency, GPU-rendered native widgets and glass panels that automatically follow RustyFiles' theme, accent color, font, Acrylic/HyperGlass material, and autohide behavior:
+
+### 1. Live Prayer Times Widget & Glass Panel (Left Dock Island)
+- **Location:** Integrated into the Left Dock Island right beside Start and Weather.
+- **Offline Astronomical Engine:** Built-in offline calculation (`crates/rf-app/src/dock/prayer.rs`) using the **Egyptian General Authority of Survey** angles (Fajr `19.5°`, Isha `17.5°`, Shafi'i Asr, Cairo default `30.0444, 31.2357`) with zero external API calls.
+- **Live Dock Readout:** Two-line RTL-isolated Arabic readout showing the active prayer (`الآن: الفجر`) and a live ticking `HH:MM:SS` countdown to the next prayer (`باقي 06:05:34 على الظهر`) with a dynamic icon that changes per prayer time.
+- **Expandable Glass Panel:** Clicking the widget opens a native glass panel (`prayer_view.rs` / `prayer_panel.rs`) displaying a large countdown timer, a progress bar from the current prayer toward the next prayer, and today's complete schedule (**Fajr, Sunrise, Dhuhr, Asr, Maghrib, Isha**).
+
+### 2. Live System Performance Monitor — CPU / GPU / RAM (Right Dock Island)
+- **Location:** Integrated into the Right Dock Island right beside the Clock.
+- **Low-Overhead Native Windows Telemetry (`crates/rf-win/src/sysstatus/sysmon.rs`):**
+  - **CPU % & logical cores:** via Win32 `GetSystemTimes` delta calculation.
+  - **RAM % & Used/Total GB:** via Win32 `GlobalMemoryStatusEx`.
+  - **GPU % + VRAM + Temperature (°C):** via dynamic runtime loading of `nvml.dll` for NVIDIA GPUs (zero link-time dependency), with automatic fallback to Windows PDH (`\GPU Engine(*engtype_3D)\Utilization Percentage`) for AMD and Intel GPUs.
+  - Runs completely off the UI thread every 1.5s and automatically pauses when the Dock is hidden or a fullscreen app is active.
+- **Live Dock Readout & Tooltip:** Fixed-width tabular-numeral readout (`CPU`, `GPU`, `RAM`) with gentle load coloring (amber at 70%+, red at 90%+) and a live detailed hover tooltip.
+- **Expandable Glass Panel:** Clicking the readout opens a native glass panel (`sysmon_view.rs` / `sysmon_panel.rs`) with live progress bars, GPU model, temperature, VRAM usage, RAM GB usage, and a one-click **Task Manager** button.
+
+### 3. Configuration (`%APPDATA%\rustyfiles\settings.toml`)
+All new settings live in `rf-settings` and reload live without restarting the Dock:
+```toml
+dock_sysmon = true
+dock_prayer_times = true
+dock_prayer_city = "القاهرة"
+dock_prayer_lat = 30.0444
+dock_prayer_lon = 31.2357
+```
+
+### 4. Summary of Code Changes
+- **New files:**
+  - `crates/rf-win/src/sysstatus/sysmon.rs` — Native Windows CPU/RAM/GPU (NVML + PDH) sampler and unit tests.
+  - `crates/rf-app/src/dock/sysmon.rs`, `sysmon_view.rs`, `sysmon_panel.rs` — Right-island widget and glass popup panel.
+  - `crates/rf-app/src/dock/prayer.rs`, `prayer_view.rs`, `prayer_panel.rs` — Offline prayer-times engine, left-island widget, glass popup panel, and unit tests.
+- **Modified files:**
+  - `crates/rf-win/src/sysstatus/mod.rs` — Exported `sysmon` module.
+  - `crates/rf-settings/src/lib.rs` — Added `dock_sysmon`, `dock_prayer_times`, `dock_prayer_city`, `dock_prayer_lat`, and `dock_prayer_lon`.
+  - `crates/rf-app/src/dock/mod.rs`, `panel.rs`, `panel_more.rs`, `host.rs` — Registered both new glass panels and live settings reload hooks.
+  - `crates/rf-app/src/dock/left.rs` — Integrated the Prayer Times block, width calculation, 1-second timer, and click toggle.
+  - `crates/rf-app/src/dock/right.rs` — Integrated the CPU/GPU/RAM block, background sampler, tooltip anchoring, hit-testing offsets, and click toggle.
+
+### Building from Source (Windows)
+```powershell
+cargo build --profile fast -p rf-app --bin rustyfiles
+# Output: target\fast\rustyfiles.exe
+```
+
+---
+
+<div dir="rtl">
+
+## العربية — التعديلات والإضافات في هذه النسخة
+
+> **حقوق الملكية والمطور الأصلي**
+> هذا المشروع هو نسخة معدّلة غير رسمية مبنية على **[RustyFiles v1.3.5](https://github.com/gelenmedya/rustyfiles)**، وهو من تطوير وإنشاء **Özer Güzel ([@gelenmedya](https://github.com/gelenmedya))**.
+> جميع حقوق المشروع الأصلي والواجهة ومحرك HyperGlass والـ Dock محفوظة للمطور الأصلي بموجب رخصة **[MIT License](LICENSE)**.
+
+تمت إضافة ميزتين أساسيتين مدمجتين مباشرة داخل شريط الـ Dock بلغة Rust وبنفس ثيم وألوان وشفافية RustyFiles:
+
+### 1. مواقيت الصلاة والعداد التنازلي (على يسار الـ Dock بجانب Start)
+- **حساب فلكي أوفلاين بدون إنترنت:** مبني على زوايا الهيئة المصرية العامة للمساحة (الفجر `19.5°`، العشاء `17.5°`، العصر الشافعي، وافتراضياً بتوقيت القاهرة) مع دعم تغيير المدينة والإحداثيات من الإعدادات.
+- **عرض مباشر على الـ Dock:** يعرض سطرين باللغة العربية (`الآن: الفجر` وفي السطر الثاني عداد تنازلي مباشر بالثانية `باقي 06:05:34 على الظهر`) مع أيقونة تتغير حسب وقت الصلاة.
+- **نافذة زجاجية تفصيلية:** عند الضغط عليها تفتح نافذة بنفس تصميم RustyFiles تعرض العداد الكبير للصلاة القادمة، شريط تقدم الوقت بين الصلاتين، وجدول اليوم بالكامل (**الفجر، الشروق، الظهر، العصر، المغرب، العشاء**).
+
+### 2. مراقب أداء الجهاز CPU / GPU / RAM (على يمين الـ Dock بجانب الساعة)
+- **قراءة أصلية وخفيفة من ويندوز بدون تحميل على الواجهة:**
+  - **المعالج (CPU):** عبر `GetSystemTimes` مع عرض عدد الأنوية.
+  - **الرامات (RAM):** عبر `GlobalMemoryStatusEx` بالنسبة والجيجابايت المستخدمة/الإجمالية.
+  - **كارت الشاشة (GPU):** عبر `nvml.dll` مباشرة لكروت NVIDIA (نسبة الاستخدام + درجة الحرارة + الـ VRAM)، مع بديل تلقائي عبر Windows PDH لكروت AMD و Intel.
+  - يعمل التحديث في الخلفية كل 1.5 ثانية ويتوقف تلقائياً عند اختفاء الـ Dock أو تشغيل التطبيقات بملء الشاشة.
+- **عرض مباشر ونافذة تفاصيل:** يعرض نسب `CPU` و `GPU` و `RAM` بشكل ثابت بدون اهتزاز مع تلوين ذكي عند ارتفاع الضغط (برتقالي عند 70%+ وأحمر عند 90%+)، وتظهر التفاصيل عند الوقوف بالماوس، وعند الضغط تفتح نافذة زجاجية بها أشرطة تقدم مفصلة وزر سريع لفتح **مدير المهام (Task Manager)**.
+
+### 3. تخصيص الإعدادات (`settings.toml`)
+يمكنك تفعيل أو إيقاف أي إضافة أو تغيير المدينة من ملف `%APPDATA%\rustyfiles\settings.toml`:
+- `dock_sysmon = true` (تفعيل/إيقاف عرض CPU / GPU / RAM)
+- `dock_prayer_times = true` (تفعيل/إيقاف عرض مواقيت الصلاة)
+- `dock_prayer_city = "القاهرة"` (اسم المدينة المعروض)
+- `dock_prayer_lat = 30.0444` و `dock_prayer_lon = 31.2357` (خط العرض والطول)
+
+</div>
+
+---
+
+<!-- Original RustyFiles README below -->
+
 <p align="center">
   <b>English</b> ·
   <a href="docs/readme/README.zh-CN.md">简体中文</a> ·

@@ -61,6 +61,14 @@ pub use tray_panel::{OVERFLOW, overflow_rect, toggle_overflow, toggle_overflow_f
 #[path = "eject_panel.rs"]
 mod eject_panel;
 pub use eject_panel::{EJECT, toggle_eject};
+// The System Monitor panel above the right island.
+#[path = "sysmon_panel.rs"]
+mod sysmon_panel;
+pub use sysmon_panel::{SYSMON, toggle_sysmon};
+// The Prayer Times panel above the left island.
+#[path = "prayer_panel.rs"]
+mod prayer_panel;
+pub use prayer_panel::{PRAYER, toggle_prayer};
 
 /// The Start panel's size when the screen has the room, logical px (642 x 720; `StartHooks::size` shortens it to the room above the
 /// island).
@@ -835,7 +843,7 @@ pub fn place_again(id: PanelId, cx: &mut App) {
 
 // Start keeps its slot when the setting changes, but the row can live in either window (issue 1939).
 fn panel_anchor(id: PanelId, kind: Kind, cx: &App) -> (Kind, Option<Rect>) {
-    if id == PanelId::START {
+    if id == PanelId::START || id == PRAYER {
         let kind = host::leading_kind(cx);
         // the shared row's leading rect inside the middle glass when merged; the island's glass as it is drawn when not
         let rect = if kind == Kind::Middle { host::start_anchor(cx) } else { host::current_glass_rect(kind, cx) };

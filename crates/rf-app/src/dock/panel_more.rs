@@ -133,6 +133,12 @@ fn create(id: PanelId, cx: &mut App) -> bool {
     if id == super::eject_panel::EJECT {
         return super::eject_panel::create(cx);
     }
+    if id == super::sysmon_panel::SYSMON {
+        return super::sysmon_panel::create(cx);
+    }
+    if id == super::prayer_panel::PRAYER {
+        return super::prayer_panel::create(cx);
+    }
     let Some((scale, _)) = host::monitor_work(cx) else { return false };
     let Some(near) = host::visible_glass_rect(Kind::Right, cx) else { return false };
     let Some(island) = panel(cx).and_then(|p| p.right_island.clone()) else { return false };

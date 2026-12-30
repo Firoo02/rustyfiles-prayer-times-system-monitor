@@ -39,6 +39,7 @@ use super::host::{Kind, MonId};
 use super::look::Palette;
 use super::net_speed;
 use super::plan;
+use super::sysmon;
 
 /// How long files are held over the "Show desktop" strip before the desktop is shown: as over an app's icon before its window comes
 /// forward (`middle.rs`, `drag_over_icon`). Shorter, and a file carried across the corner would hide every window.
@@ -85,6 +86,10 @@ pub struct RightIsland {
     speed: Option<net_speed::Texts>,
     /// The task that reads it, while the setting is on.
     speed_task: Option<Task<()>>,
+    /// Live CPU, GPU and RAM snapshot (`dock_sysmon`).
+    sysmon_snap: Option<rf_win::sysstatus::sysmon::Snapshot>,
+    /// The task that samples CPU, GPU and RAM while the dock is visible.
+    sysmon_task: Option<Task<()>>,
     /// Measured clock width in dock units for the current time/date text and active dock font.
     clock_measure: Option<(String, String, Option<String>, f32)>,
 }
@@ -131,6 +136,9 @@ const LANG_IDLE: Duration = Duration::from_secs(5);
 /// How often the network's speed is read while it is shown (off the UI thread).
 const SPEED_EVERY: Duration = Duration::from_secs(1);
 
+/// How often CPU, GPU and RAM usage are sampled while the dock is visible (off the UI thread).
+const SYSMON_EVERY: Duration = Duration::from_millis(1500);
+
 impl RightIsland {
     pub fn new(glass: Rc<RefCell<IslandGlass>>, mon: MonId, lines: ClockLines, content: Content, cx: &mut Context<Self>) -> Self {
         let reported = if mon.is_home() { plan::right_width(&lines) } else { plan::right_width_secondary(plan::clock_width(&lines), content.bell) };
@@ -150,10 +158,11 @@ impl RightIsland {
             })
             .detach();
         }
-        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), lang_task: None, vol_rest: 0.0, tip_on: None, desktop_hold: None, ime_icons: Default::default(), speed: None, speed_task: None, clock_measure: None };
+        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), lang_task: None, vol_rest: 0.0, tip_on: None, desktop_hold: None, ime_icons: Default::default(), speed: None, speed_task: None, sysmon_snap: None, sysmon_task: None, clock_measure: None };
         cx.observe_global::<super::sysstate::SysState>(|_, cx| cx.notify()).detach();
         island.start_clock(cx);
         island.network_speed_changed(cx);
+        island.sysmon_setting_changed(cx);
         island.language_setting_changed(cx);
         if mon.is_home() && island.lang_task.is_none() {
             // Read once at startup even when the language button is hidden so the right-click menu still knows whether 2+ layouts exist.
@@ -296,6 +305,72 @@ impl RightIsland {
             self.drives_changed(cx);
             self.refresh_tip(Status::Network, cx);
         }
+    }
+
+    /// The settings were read again: start or stop the CPU/GPU/RAM sampler.
+    pub fn sysmon_setting_changed(&mut self, cx: &mut Context<Self>) {
+        let on = self.mon.is_home() && sysmon::on(cx);
+        if on == self.sysmon_task.is_some() {
+            return;
+        }
+        self.sysmon_task = on.then(|| Self::follow_sysmon(cx));
+        if !on {
+            self.set_sysmon(None, cx);
+        }
+    }
+
+    /// Samples CPU, GPU and RAM usage off the UI thread while the dock is visible.
+    fn follow_sysmon(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let sampler = std::sync::Arc::new(std::sync::Mutex::new(rf_win::sysstatus::sysmon::Sampler::new()));
+            // Brief warm-up so the first CPU delta is real rather than 0%.
+            cx.background_executor().timer(Duration::from_millis(350)).await;
+            loop {
+                let seen = this.update(cx, |me, cx| !super::host::dock_away_on(me.mon, cx));
+                let Ok(seen) = seen else { break };
+                if seen {
+                    let s = sampler.clone();
+                    let snap = cx
+                        .background_executor()
+                        .spawn(async move { s.lock().ok().map(|mut g| g.sample()) })
+                        .await;
+                    if let Some(snap) = snap
+                        && this.update(cx, |me, cx| me.set_sysmon(Some(snap), cx)).is_err()
+                    {
+                        break;
+                    }
+                }
+                cx.background_executor().timer(SYSMON_EVERY).await;
+            }
+        })
+    }
+
+    fn set_sysmon(&mut self, snap: Option<rf_win::sysstatus::sysmon::Snapshot>, cx: &mut Context<Self>) {
+        let width_changed = self.sysmon_snap.as_ref().map(|s| s.gpu_pct.is_some()) != snap.as_ref().map(|s| s.gpu_pct.is_some());
+        if snap != self.sysmon_snap {
+            self.sysmon_snap = snap.clone();
+            sysmon::set_snapshot(snap, cx);
+            if width_changed {
+                self.drives_changed(cx);
+            } else {
+                cx.notify();
+            }
+            if self.tip_on == Some(OwnTip::SysMon)
+                && let Some(anchor) = self.own_anchor(OwnTip::SysMon, cx)
+                && geo::cursor().is_some_and(|(x, y)| anchor.rect.contains(x, y))
+            {
+                cx.defer(move |cx| super::tray_tip::update(Some(anchor), cx));
+            }
+        }
+    }
+
+    /// Extra horizontal dock units occupied by the CPU/GPU/RAM block plus its trailing separator.
+    fn sysmon_extra(&self, cx: &App) -> f32 {
+        if !self.mon.is_home() || super::host::vertical(cx) || !sysmon::on(cx) {
+            return 0.0;
+        }
+        let Some(snap) = self.sysmon_snap.as_ref() else { return 0.0 };
+        sysmon::widget_width(snap.gpu_pct.is_some()) + 2.0 * plan::RIGHT_SEP_GAP + rf_win::dock::layout::SEPARATOR_WIDTH
     }
 
     /// The tip over one of the island's own buttons says what is new at once, while the pointer rests on it. Only the text of a tip
@@ -600,7 +675,7 @@ impl RightIsland {
         }
         let clock_w = self.clock_width();
         if self.mon.is_home() {
-            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + plan::RIGHT_GAP + plan::BUTTON + plan::SIDE_PAD + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + self.sysmon_extra(cx) + clock_w + plan::RIGHT_GAP + plan::BUTTON + plan::SIDE_PAD + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
             plan::right_width_secondary(clock_w, self.content.bell)
         }
@@ -777,7 +852,13 @@ impl RightIsland {
     fn controls(&self, cx: &App) -> Vec<[f32; 4]> {
         let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { self.clock_width() };
         if self.mon.is_home() {
+            let sysmon_dx = self.sysmon_extra(cx);
             let mut c = super::empty::right_controls_with(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx));
+            if sysmon_dx > 0.0 && c.len() >= 2 {
+                let n = c.len();
+                c[n - 2][0] += sysmon_dx;
+                c[n - 1][0] += sysmon_dx;
+            }
             // the "Show desktop" strip after the bell (the last box), the island's full height
             if show_desktop_on(cx)
                 && let Some(bell) = c.last().copied()
@@ -839,16 +920,32 @@ impl RightIsland {
         let logical = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, edge);
         let unit = super::host::side_unit_on(self.mon, cx)?;
         let clock_w = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { self.clock_width() };
-        let (controls, first_button) = if self.mon.is_home() {
+        let (mut controls, first_button) = if self.mon.is_home() {
             let shape = super::tray_strip::shape(cx);
             let cells = shape.map_or(0, |s| s.visible + usize::from(s.chevron));
             (super::empty::right_controls_with(clock_w, shape, self.tray_extra, &self.status_widths(cx)), cells)
         } else {
             (super::empty::right_controls_secondary(clock_w, self.content.bell), 0)
         };
+        let sysmon_dx = self.sysmon_extra(cx);
+        if self.mon.is_home() && sysmon_dx > 0.0 && controls.len() >= 2 {
+            let n = controls.len();
+            controls[n - 2][0] += sysmon_dx;
+            controls[n - 1][0] += sysmon_dx;
+        }
         let buttons = self.status_buttons(cx);
         let clock_ix = if self.mon.is_home() { first_button + buttons.len() } else { 0 };
         let (ix, text) = match which {
+            OwnTip::SysMon => {
+                let snap = self.sysmon_snap.as_ref()?;
+                let x = plan::SIDE_PAD + self.tray_extra + plan::status_block_of(&self.status_widths(cx));
+                let w = sysmon::widget_width(snap.gpu_pct.is_some());
+                let y = (rf_win::dock::layout::SIDE_HEIGHT - sysmon::BLOCK_H) / 2.0;
+                let d = |v: f32| rf_win::dock::layout::px(v, unit);
+                let glass = rf_win::dock::layout::edge_axes(logical, edge);
+                let rect = rf_win::dock::layout::edge_axes(rf_win::dock::layout::Rect::from_xywh(logical.left + d(x), logical.top + d(y), d(w), d(sysmon::BLOCK_H)), edge);
+                return Some(super::tray_tip::Anchor { key: which.key(), text: snap.tooltip(), rect, clear_top: glass.top.min(rect.top) });
+            }
             OwnTip::Status(s) => (
                 first_button + buttons.iter().position(|b| *b == s)?,
                 // (the battery says its level and what it is doing, as Windows' own does)
@@ -1289,6 +1386,7 @@ fn show_desktop_strip(pal: Palette, k: f32, vertical: bool) -> Stateful<Div> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OwnTip {
     Status(Status),
+    SysMon,
     Clock,
     Bell,
     ShowDesktop,
@@ -1298,10 +1396,11 @@ impl OwnTip {
     /// The tip machine's key: apart from every tray icon's (theirs are hashes; the chevron's is `u64::MAX`).
     fn key(self) -> super::tray_source::IconKey {
         let n = match self {
-            OwnTip::Status(s) => 4 + s as u64,
+            OwnTip::Status(s) => 5 + s as u64,
             OwnTip::Clock => 1,
             OwnTip::Bell => 2,
             OwnTip::ShowDesktop => 3,
+            OwnTip::SysMon => 4,
         };
         u64::MAX - 0x100 - n
     }
@@ -1563,11 +1662,29 @@ impl Render for RightIsland {
         } else {
             (plan::CLOCK_H, vec![])
         };
+        let sysmon_shown = home && !vertical && sysmon::on(cx) && self.sysmon_snap.is_some();
+        let sysmon_el = self.sysmon_snap.as_ref().filter(|_| sysmon_shown).map(|snap| {
+            let hover = pal.hover_fill().hsla();
+            let pressed = pal.press_plate().hsla();
+            div()
+                .id("dock-sysmon")
+                .flex_shrink_0()
+                .ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k))
+                .rounded(px(8. * k))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(pressed))
+                .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::SysMon, *on, cx)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
+                .on_click(|_, _, cx| super::panel::toggle_sysmon(cx))
+                .child(sysmon::block(snap, pal, k))
+        });
+
         let clock_w = self.clock_width();
         let clock = v_flex()
             .id("dock-clock")
-            // (the gap after the separator that follows the buttons; without buttons there is no separator)
-            .when(!vertical, |d| d.ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(clock_w * k)))
+            // (the gap after the separator that follows the buttons or sysmon; without either there is no separator)
+            .when(!vertical, |d| d.ml(px(if buttons.is_empty() && !sysmon_shown { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(clock_w * k)))
             .when(vertical, |d| d.mt(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w_full())
             .h(px(clock_h * k))
             .px(px(plan::CLOCK_PAD / 2.0 * k))
@@ -1691,6 +1808,10 @@ impl Render for RightIsland {
                 .children(status_row)
                 .when(!buttons.is_empty(), |d| {
                     d.child(div().when(!vertical, |d| d.ml(px(plan::RIGHT_SEP_GAP * k)).w(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).h(px(plan::RIGHT_SEP_HEIGHT * k))).when(vertical, |d| d.mt(px(plan::RIGHT_SEP_GAP * k)).h(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).w(px(plan::RIGHT_SEP_HEIGHT * k))).bg(pal.separator().hsla()))
+                })
+                .children(sysmon_el)
+                .when(sysmon_shown, |d| {
+                    d.child(div().ml(px(plan::RIGHT_SEP_GAP * k)).w(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).h(px(plan::RIGHT_SEP_HEIGHT * k)).bg(pal.separator().hsla()))
                 })
                 .child(clock)
                 .when(self.content.bell, |d| {

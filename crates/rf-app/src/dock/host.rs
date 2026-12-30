@@ -3671,16 +3671,20 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
             right.update(cx, |v, cx| v.drives_changed(cx));
         }
     }
-    // the clock's seconds, the network's speed, and the input-language poller (each island looks at the setting itself)
+    // the clock's seconds, the network's speed, system monitor, and the input-language poller (each island looks at the setting itself)
     for right in right_islands(cx) {
         right.update(cx, |v, cx| {
             v.clock_setting_changed(cx);
             v.network_speed_changed(cx);
+            v.sysmon_setting_changed(cx);
             v.language_setting_changed(cx);
         });
     }
     if let Some(left) = host_mut(cx).and_then(|h| h.home().left.clone()) {
-        left.update(cx, |v, cx| v.width_setting_changed(cx));
+        left.update(cx, |v, cx| {
+            v.width_setting_changed(cx);
+            v.prayer_setting_changed(cx);
+        });
     }
     // The parts follow the one dock switch and their own values (`parts.rs`). The same order as at start-up, and its mirror on the way
     // out: Explorer's taskbar is hidden LAST (after the tray window and the keyboard hook that make up for it exist) and given back

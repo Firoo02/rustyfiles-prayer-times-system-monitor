@@ -22,6 +22,7 @@ use rf_win::weather_location::LocatedWeather;
 use super::backdrop::IslandGlass;
 use super::host::{Kind, MonId};
 use super::plan::{self, WeatherPicture};
+use super::prayer::{self, PrayerStatus};
 use super::start_button::{self, StartButton};
 use super::weather_text;
 use crate::t;
@@ -43,6 +44,9 @@ pub struct LeftIsland {
     condition_room: bool,
     /// Bumped whenever the source changes: a weather task of an older source ends when it sees it.
     weather_gen: u64,
+    /// Live Cairo (or configured city) prayer times status + 1-second countdown timer.
+    prayer_status: Option<PrayerStatus>,
+    prayer_task: Option<Task<()>>,
     /// The width last reported to the host (logical px).
     reported: f32,
     /// The Start button's states and motion (`start_button.rs`), and the clock its events are timed on.
@@ -167,6 +171,8 @@ impl LeftIsland {
             weather: None,
             condition_room: true,
             weather_gen: 0,
+            prayer_status: None,
+            prayer_task: None,
             reported: if mon.is_home() { plan::left_width(None) } else { plan::left_width_secondary(content.search) },
             button: StartButton::new(),
             t0: Instant::now(),
@@ -188,6 +194,7 @@ impl LeftIsland {
         };
         me.sync_hover_grow(cx);
         me.set_weather_source(city, location, cx);
+        me.prayer_setting_changed(cx);
         me
     }
 
@@ -285,7 +292,8 @@ impl LeftIsland {
             return plan::left_width_secondary(self.search);
         }
         let temp = self.weather.map(|o| o.text_in(self.fahrenheit));
-        plan::left_width_lines(temp.as_deref(), self.condition_text())
+        let prayer_w = if self.prayer_status.is_some() { prayer::extra_width() } else { 0.0 };
+        plan::left_width_lines(temp.as_deref(), self.condition_text()) + prayer_w
     }
 
     /// The left button went down on a launcher. Nothing shows yet: it is a click until the pointer moves away. From here the pointer
@@ -502,7 +510,8 @@ impl LeftIsland {
         let Some(o) = self.weather else { return false };
         let Some(label) = weather_text::code_label(o.code) else { return false };
         let Some((display, right, middle)) = super::host::weather_room(cx) else { return false };
-        let fits = plan::condition_line_fits(display, right, middle, plan::left_width_lines(Some(&o.text_in(self.fahrenheit)), Some(label)));
+        let prayer_w = if self.mon.is_home() && !super::host::vertical(cx) && prayer::on(cx) && self.prayer_status.is_some() { prayer::extra_width() } else { 0.0 };
+        let fits = plan::condition_line_fits(display, right, middle, plan::left_width_lines(Some(&o.text_in(self.fahrenheit)), Some(label)) + prayer_w);
         std::mem::replace(&mut self.condition_room, fits) != fits
     }
 
@@ -624,6 +633,12 @@ impl LeftIsland {
             c
         } else {
             let mut c = if self.mon.is_home() { super::empty::left_controls() } else { super::empty::left_controls_secondary(self.search) };
+            if self.mon.is_home() && prayer::on(cx) && self.prayer_status.is_some() {
+                let temp = self.weather.map(|o| o.text_in(self.fahrenheit));
+                let before_prayer = plan::left_width_lines(temp.as_deref(), self.condition_text()) - plan::SIDE_PAD;
+                let px0 = before_prayer + prayer::SEP_GAP + rf_win::dock::layout::SEPARATOR_WIDTH + prayer::SEP_GAP;
+                c.push([px0, (rf_win::dock::layout::SIDE_HEIGHT - prayer::BLOCK_H) / 2.0, prayer::BLOCK_W, prayer::BLOCK_H]);
+            }
             c.extend(self.pin_boxes(cx));
             c
         };
@@ -662,8 +677,59 @@ impl LeftIsland {
 
     fn auto_length(&self, cx: &App) -> f32 {
         let temp = self.weather.map(|o| o.text_in(self.fahrenheit));
-        plan::left_length(self.mon.is_home(), self.search, super::host::vertical(cx), super::host::leading_is_merged(self.mon, cx), temp.as_deref(), self.condition_text())
+        let vertical = super::host::vertical(cx);
+        let prayer_w = if self.mon.is_home() && !vertical && prayer::on(cx) && self.prayer_status.is_some() { prayer::extra_width() } else { 0.0 };
+        plan::left_length(self.mon.is_home(), self.search, vertical, super::host::leading_is_merged(self.mon, cx), temp.as_deref(), self.condition_text())
+            + prayer_w
             + pins_extra(self.pins_n)
+    }
+
+    /// Starts, restarts or stops the 1-second prayer countdown timer when settings change.
+    pub fn prayer_setting_changed(&mut self, cx: &mut Context<Self>) {
+        let on = self.mon.is_home() && prayer::on(cx);
+        if !on {
+            self.prayer_task = None;
+            if self.prayer_status.take().is_some() {
+                prayer::set_status(None, cx);
+                self.report_width(cx);
+                cx.notify();
+            }
+            return;
+        }
+        let now = prayer::current_status(cx);
+        let had = self.prayer_status.is_some();
+        self.prayer_status = Some(now.clone());
+        prayer::set_status(Some(now), cx);
+        if !had {
+            self.report_width(cx);
+        }
+        cx.notify();
+        if self.prayer_task.is_some() {
+            return;
+        }
+        self.prayer_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let ok = this.update(cx, |me, cx| {
+                    if !prayer::on(cx) {
+                        return false;
+                    }
+                    let panel_open = super::panel::is_open(cx);
+                    if !super::host::dock_away_on(me.mon, cx) || panel_open {
+                        let next = prayer::current_status(cx);
+                        if me.prayer_status.as_ref() != Some(&next) {
+                            me.prayer_status = Some(next.clone());
+                            prayer::set_status(Some(next), cx);
+                            cx.notify();
+                        }
+                    }
+                    true
+                });
+                if !matches!(ok, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     fn report_width(&mut self, cx: &mut Context<Self>) {
@@ -1181,6 +1247,38 @@ impl Render for LeftIsland {
                 .child(text)
         });
 
+        let prayer_shown = self.mon.is_home() && !vertical && prayer::on(cx) && self.prayer_status.is_some();
+        let prayer_el = self.prayer_status.as_ref().filter(|_| prayer_shown).map(|status| {
+            let hover = pal.hover_fill().hsla();
+            let sep = pal.separator().hsla();
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .opacity(weather_alpha)
+                .child(div().ml(px(prayer::SEP_GAP * k)).w(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).h(px(plan::RIGHT_SEP_HEIGHT * k)).bg(sep))
+                .child(
+                    div()
+                        .id("dock-prayer")
+                        .ml(px(prayer::SEP_GAP * k))
+                        .rounded(px(8. * k))
+                        .when(field_hidden, |d| {
+                            d.cursor_text()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| super::panel::focus_start_field(cx))
+                        })
+                        .when(!field_hidden, |d| {
+                            d.cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .active(move |s| s.bg(plate))
+                                .on_click(|ev, _, cx| {
+                                    if is_left_click(ev) {
+                                        super::panel::toggle_prayer(cx);
+                                    }
+                                })
+                        })
+                        .child(prayer::block(status, pal, k)),
+                )
+        });
+
         // The launchers at the island's right end: the island's own (apps dropped on it, which stand here whether they run or not)
         // and, with the setting, the middle island's pinned apps that are not running (issue 137). A click starts the app or brings
         // its window, a right click opens its menu, as on the middle island; a running one has the middle island's mark under it.
@@ -1350,7 +1448,7 @@ impl Render for LeftIsland {
                         DockEdge::Right => d.items_end().pr(foot),
                         DockEdge::Left => d.items_start().pl(foot),
                     }
-                }).when(show_logo, |d| d.child(logo)).children(search).children(weather)
+                }).when(show_logo, |d| d.child(logo)).children(search).children(weather).children(prayer_el)
                 // (the launchers stand at the right end, also when the island is wider than its content)
                 .when(launchers.is_some(), |d| d.child(div().flex_1().when(!vertical, |s| s.min_w(px(PIN_START_GAP * k))).when(vertical, |s| s.min_h(px(PIN_START_GAP * k)))))
                 .children(launchers))
